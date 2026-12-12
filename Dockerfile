@@ -1,4 +1,4 @@
-FROM ollama/ollama:0.32.15
+FROM ollama/ollama:0.40.22
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends curl ca-certificates && \
