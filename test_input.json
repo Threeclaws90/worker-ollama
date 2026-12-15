@@ -5,6 +5,9 @@
         "role": "user",
         "content": "Reply with exactly one word: hello"
       }
-    ]
+    ],
+    "options": {
+      "num_ctx": 1048576
+    }
   }
 }
