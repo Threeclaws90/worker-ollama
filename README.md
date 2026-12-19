@@ -113,6 +113,7 @@ Caveats worth knowing before you pick a repo:
 | `prompt` | string | one of `messages`/`prompt` | Raw completion prompt |
 | `model` | string | no | Overrides the endpoint's configured model; pulled on demand if missing |
 | `stream` | bool | no | Stream response chunks (default `false`) |
+| `stream_batch_seconds` | number | no | Send streamed lines in batches, one list per this many seconds (max `5`). Default: one chunk per line |
 | `options` | object | no | Ollama options (`temperature`, `num_ctx`, `top_p`, ...) |
 | `tools` | array | no | Tool definitions for models that support tool calling |
 | `format` | string/object | no | `"json"` or a JSON schema for structured output |
@@ -148,6 +149,8 @@ Caveats worth knowing before you pick a repo:
 ### Streaming
 
 Set `"stream": true` and use `/run` + `/stream/<JOB_ID>`, or `/runsync` to receive the aggregated stream. Each chunk is a JSON line in Ollama's [streaming format](https://github.com/ollama/ollama/blob/main/docs/api.md).
+
+Every chunk costs the worker one round trip to Runpod (about 110 ms), so one chunk per token caps the stream at roughly 9 tokens/s, however fast the GPU generates. Set `"stream_batch_seconds": 0.2` to receive a list of JSON lines per chunk instead; the first token still goes out as soon as it arrives.
 
 ### Output
 

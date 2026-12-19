@@ -1110,6 +1110,54 @@ def warm_default_model():
         return False
 
 
+# Upper bound for input.stream_batch_seconds: longer batches would make the
+# stream look stalled to the client.
+MAX_STREAM_BATCH_SECONDS = 5.0
+
+
+def stream_batch_seconds(job_input):
+    """The batching interval a client asked for, or None for one item per line.
+
+    Every yielded item costs the Runpod SDK one sequential HTTP round trip (about
+    110 ms measured), so one item per token caps a stream at roughly 9 tokens/s
+    no matter how fast the GPU is. Batching is opt-in because a batch is a list
+    of lines, which clients written for single lines don't understand.
+    """
+    value = job_input.get("stream_batch_seconds")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds != seconds or seconds < 0:  # NaN or negative
+        return None
+    return min(seconds, MAX_STREAM_BATCH_SECONDS)
+
+
+def batch_lines(lines, seconds, clock=time.monotonic):
+    """Group Ollama's NDJSON lines into lists, one list per `seconds` of output.
+
+    A batch is sent once a line arrives after the interval has passed, so the
+    first token goes out as soon as it arrives (prompt processing already used
+    up the interval) and the rest follow in steady bursts. The last batch is
+    sent when Ollama closes the stream.
+    """
+    batch = []
+    last_sent = clock()
+    for line in lines:
+        if not line:
+            continue
+        batch.append(line.decode("utf-8") if isinstance(line, bytes) else line)
+        now = clock()
+        if now - last_sent >= seconds:
+            yield batch
+            batch = []
+            last_sent = now
+    if batch:
+        yield batch
+
+
 def handler(job):
     job_input = job.get("input") or {}
 
@@ -1159,10 +1207,14 @@ def handler(job):
                 if not response.ok:
                     yield {"error": f"Ollama request failed: {ollama_error(response)}"}
                     return
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-                    yield line.decode("utf-8")
+                batch_seconds = stream_batch_seconds(job_input)
+                if batch_seconds is None:
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        yield line.decode("utf-8")
+                else:
+                    yield from batch_lines(response.iter_lines(), batch_seconds)
         else:
             response = session.post(endpoint, json=payload, timeout=3600)
             if not response.ok:
