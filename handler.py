@@ -26,6 +26,14 @@ RUNPOD_MODEL_CACHE_DIR = os.environ.get(
     "RUNPOD_MODEL_CACHE_DIR", "/runpod-volume/huggingface-cache/hub"
 )
 OLLAMA_TEMPLATE = os.environ.get("OLLAMA_TEMPLATE", "")
+# Registration settings for a Hugging Face GGUF. Ollama's library packages carry
+# these in their manifest; an imported GGUF gets none of them. Without a renderer
+# Ollama falls back to the GGUF's own Jinja template, and without
+# draft_num_predict it drops the MTP flags even when the GGUF has the MTP layer
+# (server/routes.go zeroes DraftNumPredict unless the model or request sets it).
+OLLAMA_RENDERER = os.environ.get("OLLAMA_RENDERER", "").strip()
+OLLAMA_PARSER = os.environ.get("OLLAMA_PARSER", "").strip()
+OLLAMA_DRAFT_NUM_PREDICT = os.environ.get("OLLAMA_DRAFT_NUM_PREDICT", "").strip()
 # Used only when neither HF_MODEL nor OLLAMA_MODEL is set, so the worker still
 # serves something out of the box rather than erroring on the first request.
 FALLBACK_MODEL = "llama3.2:3b"
@@ -658,6 +666,64 @@ def file_digest(path):
     return f"sha256:{hasher.hexdigest()}"
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+# <cache>/models--<org>--<name>/snapshots/<commit>/<file>. Hub repo names can't
+# contain "--", so the first "--" after "models--" separates org and name.
+_SNAPSHOT_PATH_RE = re.compile(r"/models--([^/]+?)--([^/]+)/snapshots/([0-9a-f]{40})/(.+)$")
+
+
+def cached_digest(path):
+    """The sha256 of a Hugging Face file without reading it, or None.
+
+    Reading a 15 GiB GGUF to hash it costs ~17 s of every cold start. The hub
+    cache names each LFS file blobs/<sha256>, so a symlinked snapshot gives the
+    hash away. Runpod's model store keeps real files in snapshots/ instead; there
+    the folder name is the exact commit, and the Hub reports the file's sha256
+    for it. Git-tracked files (40-char names) and failed lookups return None, and
+    the caller hashes the file.
+    """
+    real = os.path.realpath(path)
+    name = os.path.basename(real)
+    if os.path.basename(os.path.dirname(real)) == "blobs" and _SHA256_HEX_RE.match(name):
+        return f"sha256:{name}"
+
+    match = _SNAPSHOT_PATH_RE.search(real.replace(os.sep, "/"))
+    if not match:
+        return None
+    org, repo, commit, rel = match.groups()
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().get_paths_info(
+            f"{org}/{repo}", [rel], revision=commit, token=HF_TOKEN or None
+        )
+        sha256 = info[0].lfs.sha256 if info and getattr(info[0], "lfs", None) else ""
+    except Exception as err:  # Network or API trouble only costs the hashing time.
+        print(f"Hub lookup of the sha256 for {rel} failed ({err}) — hashing the file", flush=True)
+        return None
+    if not _SHA256_HEX_RE.match(sha256 or ""):
+        return None
+    return f"sha256:{sha256}"
+
+
+def registration_overrides():
+    """Fields for /api/create from OLLAMA_RENDERER, OLLAMA_PARSER and OLLAMA_DRAFT_NUM_PREDICT."""
+    fields = {}
+    if OLLAMA_RENDERER:
+        fields["renderer"] = OLLAMA_RENDERER
+    if OLLAMA_PARSER:
+        fields["parser"] = OLLAMA_PARSER
+    if OLLAMA_DRAFT_NUM_PREDICT:
+        try:
+            draft = int(OLLAMA_DRAFT_NUM_PREDICT)
+        except ValueError:
+            raise ValueError(
+                f"OLLAMA_DRAFT_NUM_PREDICT must be a whole number, got '{OLLAMA_DRAFT_NUM_PREDICT}'"
+            )
+        fields["parameters"] = {"draft_num_predict": draft}
+    return fields
+
+
 def blob_present(digest):
     response = session.head(f"{OLLAMA_BASE_URL}/api/blobs/{digest}", timeout=30)
     return response.status_code == 200
@@ -702,7 +768,11 @@ def create_model_from_gguf(model, paths):
     total = sum(os.path.getsize(p) for p in paths)
     files = {}
     for path in paths:
-        digest = file_digest(path)
+        digest = cached_digest(path)
+        if digest:
+            print(f"Digest of {os.path.basename(path)} known without hashing: {digest}", flush=True)
+        else:
+            digest = file_digest(path)
         linked = True
         if not blob_present(digest):
             linked = link_blob(path, digest)
@@ -718,23 +788,14 @@ def create_model_from_gguf(model, paths):
     payload = {"model": model, "files": files, "stream": False}
     if OLLAMA_TEMPLATE:
         payload["template"] = OLLAMA_TEMPLATE
+    overrides = registration_overrides()
+    payload.update(overrides)
     print(f"Registering '{model}' from {sorted(files)}", flush=True)
+    if overrides:
+        print(f"  with {overrides}", flush=True)
     response = session.post(f"{OLLAMA_BASE_URL}/api/create", json=payload, timeout=7200)
     response.raise_for_status()
-
-    # /api/create answers 200 and reports failures inside the body, so the status
-    # code alone proves nothing.
-    error = None
-    for line in response.text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("error"):
-            error = event["error"]
+    error = create_error(response)
     if error:
         if is_out_of_space(error):
             raise ValueError(
@@ -746,6 +807,70 @@ def create_model_from_gguf(model, paths):
         raise ValueError(f"ollama create failed for '{model}': {error}")
 
     describe_model(model)
+
+
+def reapply_registration_overrides(model):
+    """Put the current registration settings on a model registered by an earlier worker.
+
+    A network volume keeps the registered model, so a worker that finds it skips
+    registration and would never see changed OLLAMA_RENDERER / OLLAMA_PARSER /
+    OLLAMA_DRAFT_NUM_PREDICT values. Creating the model from itself rewrites only
+    the manifest; the weights are reused, so this takes about a second.
+    """
+    overrides = registration_overrides()
+    if not overrides:
+        return
+    # Runs on every request via ensure_default_model, so only touch the manifest
+    # when it differs: a rewritten manifest can make Ollama reload the weights.
+    response = session.post(f"{OLLAMA_BASE_URL}/api/show", json={"model": model}, timeout=60)
+    response.raise_for_status()
+    if not overrides_differ(overrides, response.json()):
+        return
+    print(f"Applying {overrides} to '{model}'", flush=True)
+    payload = {"model": model, "from": model, "stream": False}
+    payload.update(overrides)
+    response = session.post(f"{OLLAMA_BASE_URL}/api/create", json=payload, timeout=600)
+    response.raise_for_status()
+    error = create_error(response)
+    if error:
+        raise ValueError(f"ollama create failed applying settings to '{model}': {error}")
+
+
+# /api/show lists options as fmt "%-30s %#v" lines (server/routes.go); a JSON
+# number may come back as a float, so accept "4" and "4.0".
+_DRAFT_PARAM_RE = re.compile(r"^draft_num_predict\s+(-?\d+)(?:\.0+)?\s*$", re.M)
+
+
+def overrides_differ(overrides, show):
+    """True when an /api/show response lacks any of the registration overrides."""
+    for key in ("renderer", "parser"):
+        if key in overrides and (show.get(key) or "") != overrides[key]:
+            return True
+    if "parameters" in overrides:
+        match = _DRAFT_PARAM_RE.search(show.get("parameters") or "")
+        if not match or int(match.group(1)) != overrides["parameters"]["draft_num_predict"]:
+            return True
+    return False
+
+
+def create_error(response):
+    """The error an /api/create response reports, or None.
+
+    /api/create answers 200 and reports failures inside the body, so the status
+    code alone proves nothing.
+    """
+    error = None
+    for line in response.text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("error"):
+            error = event["error"]
+    return error
 
 
 def pull_hf_model_with_token(model):
@@ -838,6 +963,8 @@ def ensure_default_model():
     local = get_local_models()
     if model in local or f"{model}:latest" in local:
         print(f"Model already present: {model}", flush=True)
+        if HF_MODEL:
+            reapply_registration_overrides(model)
         describe_model(model)
         return model
     if HF_MODEL:

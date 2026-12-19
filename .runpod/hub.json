@@ -81,6 +81,46 @@
         }
       },
       {
+        "key": "OLLAMA_RENDERER",
+        "input": {
+          "name": "Renderer",
+          "type": "string",
+          "description": "Ollama renderer used when registering a Hugging Face GGUF, e.g. 'qwen3.8'. Leave empty to use the GGUF's own Jinja template.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "OLLAMA_PARSER",
+        "input": {
+          "name": "Parser",
+          "type": "string",
+          "description": "Ollama output parser used when registering a Hugging Face GGUF, e.g. 'qwen3.5'. Usually set together with Renderer.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "OLLAMA_DRAFT_NUM_PREDICT",
+        "input": {
+          "name": "MTP Draft Tokens",
+          "type": "string",
+          "description": "Draft tokens per step for a GGUF with a built-in MTP layer, e.g. '4'. Ollama only enables MTP speculative decoding when this is set. Leave empty to disable.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "OLLAMA_LLM_LIBRARY",
+        "input": {
+          "name": "GPU Library",
+          "type": "string",
+          "description": "Set to 'cuda_v12' to avoid compiling GPU code on every cold start (much faster warm-up and first requests on A40/L40/RTX 4090/H100/B200/RTX PRO 6000 class GPUs). Leave empty for automatic selection.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
         "key": "OLLAMA_CONTEXT_LENGTH",
         "input": {
           "name": "Context Length",

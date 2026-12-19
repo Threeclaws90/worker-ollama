@@ -563,3 +563,114 @@ def test_falls_back_when_ollama_model_is_blank(monkeypatch):
 )
 def test_normalize_model_name(given, expected):
     assert handler.normalize_model_name(given) == expected
+
+
+# --- cached_digest: sha256 from the hub cache's blob name ----------------------
+
+
+def test_cached_digest_reads_the_blob_name(tmp_path):
+    digest = "0c7cfe3060493485bb9a6a51195897b0c1d347a49929206adb9a52170183ea03"
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    (blobs / digest).write_bytes(b"gguf")
+    assert handler.cached_digest(str(blobs / digest)) == f"sha256:{digest}"
+
+
+def test_cached_digest_ignores_git_hashes_and_other_folders(tmp_path):
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    git_hash = blobs / ("a" * 40)
+    git_hash.write_bytes(b"json")
+    assert handler.cached_digest(str(git_hash)) is None
+    plain = tmp_path / "model.gguf"
+    plain.write_bytes(b"gguf")
+    assert handler.cached_digest(str(plain)) is None
+
+
+def _model_store_file(tmp_path):
+    """A real file in snapshots/, the way Runpod's model store lays it out."""
+    commit = "c4b90228246aef7ecc6cb2be9d80575a911a0f3a"
+    snapshot = tmp_path / "models--huihui-ai--Some-Model-GGUF" / "snapshots" / commit
+    snapshot.mkdir(parents=True)
+    path = snapshot / "Some-Model-Q4_K_M.gguf"
+    path.write_bytes(b"gguf")
+    return path, commit
+
+
+def test_cached_digest_asks_the_hub_for_model_store_files(tmp_path, monkeypatch):
+    path, commit = _model_store_file(tmp_path)
+    digest = "0c7cfe3060493485bb9a6a51195897b0c1d347a49929206adb9a52170183ea03"
+    seen = {}
+
+    class FakeApi:
+        def get_paths_info(self, repo_id, paths, revision=None, token=None):
+            seen.update(repo_id=repo_id, paths=paths, revision=revision)
+            return [types.SimpleNamespace(lfs=types.SimpleNamespace(sha256=digest))]
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.HfApi = FakeApi
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    assert handler.cached_digest(str(path)) == f"sha256:{digest}"
+    assert seen == {"repo_id": "huihui-ai/Some-Model-GGUF",
+                    "paths": ["Some-Model-Q4_K_M.gguf"], "revision": commit}
+
+
+def test_cached_digest_falls_back_when_the_hub_lookup_fails(tmp_path, monkeypatch):
+    path, _commit = _model_store_file(tmp_path)
+
+    class BrokenApi:
+        def get_paths_info(self, *args, **kwargs):
+            raise OSError("no network")
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.HfApi = BrokenApi
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    assert handler.cached_digest(str(path)) is None
+
+
+# --- registration overrides ----------------------------------------------------
+
+
+def test_registration_overrides_empty_by_default(monkeypatch):
+    for name in ("OLLAMA_RENDERER", "OLLAMA_PARSER", "OLLAMA_DRAFT_NUM_PREDICT"):
+        monkeypatch.setattr(handler, name, "")
+    assert handler.registration_overrides() == {}
+
+
+def test_registration_overrides_all_set(monkeypatch):
+    monkeypatch.setattr(handler, "OLLAMA_RENDERER", "qwen3.8")
+    monkeypatch.setattr(handler, "OLLAMA_PARSER", "qwen3.5")
+    monkeypatch.setattr(handler, "OLLAMA_DRAFT_NUM_PREDICT", "4")
+    assert handler.registration_overrides() == {
+        "renderer": "qwen3.8",
+        "parser": "qwen3.5",
+        "parameters": {"draft_num_predict": 4},
+    }
+
+
+def test_registration_overrides_rejects_bad_draft_count(monkeypatch):
+    monkeypatch.setattr(handler, "OLLAMA_DRAFT_NUM_PREDICT", "four")
+    with pytest.raises(ValueError, match="OLLAMA_DRAFT_NUM_PREDICT"):
+        handler.registration_overrides()
+
+
+OVERRIDES = {"renderer": "qwen3.8", "parser": "qwen3.5", "parameters": {"draft_num_predict": 4}}
+
+
+@pytest.mark.parametrize(
+    "show, differ",
+    [
+        ({"renderer": "qwen3.8", "parser": "qwen3.5",
+          "parameters": "draft_num_predict              4\ntemperature                    1"}, False),
+        ({"renderer": "qwen3.8", "parser": "qwen3.5",
+          "parameters": "draft_num_predict              4.0"}, False),
+        ({"renderer": "", "parser": "", "parameters": ""}, True),
+        ({"renderer": "qwen3.8", "parser": "qwen3.5", "parameters": ""}, True),
+        ({"renderer": "qwen3.8", "parser": "qwen3.5",
+          "parameters": "draft_num_predict              8"}, True),
+        ({"renderer": "qwen3.5", "parser": "qwen3.5",
+          "parameters": "draft_num_predict              4"}, True),
+    ],
+)
+def test_overrides_differ(show, differ):
+    assert handler.overrides_differ(OVERRIDES, show) is differ

@@ -176,10 +176,16 @@ Non-streaming responses return Ollama's native response object:
 | `OLLAMA_MODELS` | auto | Ollama's model store. Defaults to `/runpod-volume/ollama/models` when that is writable, else `/root/.ollama/models` |
 | `RUNPOD_MODEL_CACHE_DIR` | `/runpod-volume/huggingface-cache/hub` | Where Runpod's model store mounts its cache |
 | `OLLAMA_TEMPLATE` | — | Chat template override used when registering a Hugging Face GGUF |
+| `OLLAMA_RENDERER` | — | Ollama renderer for a Hugging Face GGUF (e.g. `qwen3.8`). Without it Ollama uses the GGUF's own Jinja template |
+| `OLLAMA_PARSER` | — | Ollama output parser for a Hugging Face GGUF (e.g. `qwen3.5`); usually set together with `OLLAMA_RENDERER` |
+| `OLLAMA_DRAFT_NUM_PREDICT` | — | Draft tokens per step for a GGUF with a built-in MTP layer (e.g. `4`). Ollama only turns on MTP speculative decoding when this is set |
+| `OLLAMA_LLM_LIBRARY` | auto | Set to `cuda_v12` to skip GPU code compilation on every cold start (see below) |
 | `OLLAMA_KEEP_ALIVE` | `-1` (forever) | How long models stay loaded in VRAM |
 | `OLLAMA_LOAD_TIMEOUT` | `60m` | How long Ollama waits for a model to load into memory before failing the request. Ollama's own default is `5m`, which a large model on a fresh worker can exceed |
 
 **Boot warm-up:** after registering the configured model, the worker loads it into GPU memory before accepting jobs (an empty-prompt `/api/generate`, bounded by `OLLAMA_LOAD_TIMEOUT`). Registering only writes the model to disk — Ollama loads VRAM lazily on the first inference — so without the warm-up the *first user request* pays the multi-minute load and can hit the execution timeout. With `OLLAMA_KEEP_ALIVE=-1` the weights then stay resident for the worker's lifetime. If the warm-up fails, the worker logs the cause and still starts; the first request retries the load.
+
+**Slow first requests:** Ollama picks its CUDA 13 library on current drivers, and on Linux that library ships only PTX (`*-virtual` in Ollama's `llama/server/CMakePresets.json`). The driver then compiles every GPU kernel on first use, and the compiled code is lost with the container, so each new worker pays again: measured on an RTX PRO 6000 with a 27B Q4_K_M model, 22 s warm-up, 18 s MTP setup, and up to 85 s for the first prompt of a new length. The CUDA 12 library in the same image has ready machine code for compute capability 8.6, 8.9, 9.0, 10.0 and 12.0. With `OLLAMA_LLM_LIBRARY=cuda_v12` the same model loaded in 4 s and the first 97-token prompt took 0.27 s, at the same generation speed. Leave it unset on GPUs outside that list (e.g. compute capability 10.3, 11.0 or 12.1), which only the CUDA 13 library supports.
 
 ## Storage and disk sizing
 
@@ -217,6 +223,7 @@ If `/runpod-volume` exists but isn't writable — a model-store mount with no vo
 - **GGUF only.** Safetensors-only Hugging Face repos are rejected with an error — use a GGUF conversion of the model.
 - **Multimodal projectors are skipped.** A repo shipping `mmproj-*.gguf` alongside the model has that file excluded from automatic selection, since it holds no language-model weights and Ollama rejects every request against it. Vision input is therefore not wired up; the language model is served text-only.
 - **One cached model per endpoint**, and the model store downloads every quantization in the repo.
+- **Imported GGUFs don't get the settings of Ollama's library packages.** A library package such as `huihui_ai/Qwen3.8-abliterated:27b` carries a renderer, a parser and `draft_num_predict`; the same model imported from Hugging Face has none of them, so it runs on the GGUF's Jinja template and without MTP. Set `OLLAMA_RENDERER`, `OLLAMA_PARSER` and `OLLAMA_DRAFT_NUM_PREDICT` to match (`ollama show --modelfile <package>` lists them). Changed values are applied to an already registered model on the next start.
 - A GGUF with no embedded chat template produces malformed chat output. Set `OLLAMA_TEMPLATE`, or pass `template` per request. The worker logs a warning when it detects this.
 - **VRAM is not enforced, only reported.** If the weights don't fit, the worker warns and Ollama offloads the remainder to CPU — the model still answers, much more slowly. Pick a larger GPU, a smaller `HF_QUANTIZATION`, or a lower `OLLAMA_CONTEXT_LENGTH`.
 
